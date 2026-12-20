@@ -1,0 +1,39 @@
+# Copy to docker-compose.yml and create a .env file from .env.example.
+services:
+  family-diary:
+    image: python:3.12-slim
+    container_name: family-diary
+    restart: unless-stopped
+    working_dir: /app
+    command:
+      - sh
+      - -c
+      - |
+        [ -x /opt/venv/bin/python ] || python -m venv /opt/venv
+        /opt/venv/bin/pip install -q --no-cache-dir -r /app/requirements.txt
+        exec /opt/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      # Bound to localhost: put a reverse proxy (HTTPS) in front of it.
+      - "127.0.0.1:18080:8000"
+    environment:
+      SESSION_HTTPS_ONLY: "true"            # "false" only for plain-http testing
+      IMMICH_ALLOWED: "public"              # off (default) | public (internet https only) | true (any address, e.g. LAN)
+      DATABASE_URL: "sqlite:////app/data/family_diary.db"
+      APP_TIMEZONE: "${APP_TIMEZONE:-Asia/Seoul}"
+      TRUSTED_PROXIES: "${TRUSTED_PROXIES:-}"
+      FD_DATA_KEY: "${FD_DATA_KEY:?FD_DATA_KEY is not set}"
+      # DIARY_MAX_VIDEO_SECONDS: "120"     # longest Immich video that can be attached (s)
+      # GDRIVE_MAX_VIDEO_SECONDS: "10"     # longest Google Drive video (originals are streamed) (s)
+      # GOOGLE_CACHE_SECONDS: "21600"      # Google Calendar cache (s)
+      # GDRIVE_SYNC_SECONDS: "21600"       # Google Drive folder listing refresh (s)
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ${APP_VOLUME}:/app
+      - ${KIDSNOTE}:/import/kidsnote:ro
+      - family_diary_venv:/opt/venv
+
+volumes:
+  family_diary_venv:

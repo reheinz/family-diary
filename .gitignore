@@ -1,0 +1,40 @@
+# ---- Runtime data: never commit ----
+# DB, login secret, Google key, backups, import reports all live here
+data/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak*
+*.sqlite
+*.sqlite3
+.session_secret
+google_sa*.json
+*_report*.txt
+
+# ---- Local settings / secrets ----
+.env
+*.env
+!.env.example
+docker-compose.override.yml
+# Words checked by check_before_push.sh (your names, domain, ...)
+.publish-blocklist
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# ---- OS / NAS / editors ----
+.DS_Store
+Thumbs.db
+@eaDir/
+#recycle/
+.vscode/
+.idea/
+*.swp
+
+# ---- Old one-off scripts (kept locally only) ----
+_old_scripts/
