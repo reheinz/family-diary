@@ -7,6 +7,7 @@
 **구글 캘린더** 일정으로 제목과 라벨을 채우며, 일기장마다 원하는 가족 그룹에만 공개할 수 있습니다.
 
 화면은 한국어가 기본이며, 계정마다 일부 언어 지원됩니다.
+
 <img width="636" height="411" alt="image" src="https://github.com/user-attachments/assets/5805be8b-137c-4cb6-a367-f4310dcc2f3d" />
 
 ## 기능
