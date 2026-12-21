@@ -29,7 +29,7 @@ function uiLangWanted(saved){
   const n = (navigator.languages && navigator.languages[0] || navigator.language || '').toLowerCase();
   return n.startsWith('ko') ? 'ko' : n.startsWith('ja') ? 'ja' : n.startsWith('zh') ? 'zh' : 'en';
 }
-if(uiLangWanted() !== 'ko') document.write('<script src="/static/i18n.js?v=3"><\/script>');
+if(uiLangWanted() !== 'ko') document.write('<script src="/static/i18n.js?v=6"><\/script>');
 // Match the UI to the language saved in the account (if a Korean page without the translation file switches to another language, reload to fetch it)
 function i18nSync(saved){
   if(window.I18N){ I18N.sync(saved); return; }
@@ -4718,24 +4718,56 @@ async function mdReload(msg){
   loadTimeline();                               // Label colors/names may have changed
 }
 // Import parenting app diaries (Drive diaries): choosing an app expands its section → preview → import
+//  BabyTime: exported TXT/HTML + photos.  Kidsnote: backup folders ('2021-06-25-title-number/photos/…') uploaded as they are.
 function mdImportBox(d){
   const box = h('div');
   const sel = document.createElement('select'); sel.className = 'adm-select';
-  [['', '선택 안 함'], ['babytime', '베이비타임'], ['kidsnote', '키즈노트 (준비 중)']].forEach(([v, t]) => {
+  [['', '선택 안 함'], ['babytime', '베이비타임'], ['kidsnote', '키즈노트']].forEach(([v, t]) => {
     const o = document.createElement('option'); o.value = v; o.textContent = t; sel.appendChild(o);
   });
   box.appendChild(admField('육아 앱 일기 가져오기', sel));
   const panel = h('div', 'md-import hidden');
+  const knHelp = h('div', 'md-mini', '키즈노트 백업 폴더(Kidsnote_album, Kidsnote_report 등)를 풀어 둔 그대로 이 일기장의 구글 드라이브 폴더 안에 올려 두세요. 게시글 폴더 하나가 그날 일기 한 편이 되고, 라벨은 Edu 로 붙어요. 이미 가져온 게시글은 다시 가져오지 않아요.');
   const inp = admInput('', '내보낸 폴더 링크 (비우면 연결된 폴더 전체)');
   const ow = admCheck('이미 글이 있는 날도 가져온 글로 바꾸기', false);
   const pw = admInput('', '일기 로그인 비밀번호'); pw.type = 'password'; pw.autocomplete = 'current-password';
   const result = h('div', 'md-mini');
+  const knSummary = r => {
+    const parts = [`${r.first} ~ ${r.last}`, `게시글 ${r.found}개`, `새 일기 ${r.new}`, `이미 가져옴 ${r.existing}`, `사진 ${r.photos}장`];
+    if(r.videos) parts.push(`동영상 ${r.videos}개`);
+    if(r.videos_skipped) parts.push(`${r.max_video_seconds || 10}초가 넘는 동영상 ${r.videos_skipped}개는 빼요`);
+    return parts.join(' · ');
+  };
+  const knPoll = async () => {
+    try{
+      const st = await api(`/api/my/diaries/${d.id}/import-app/status`);
+      if(st.running){
+        result.textContent = `${st.phase || '가져오는 중'}… ${st.total ? `${st.done} / ${st.total}` : ''}`;
+        setTimeout(knPoll, 1500);
+        return;
+      }
+      if(st.error){ result.textContent = st.error; return; }
+      const r = st.result;
+      if(!r) return;
+      result.textContent = `가져왔어요: 새 일기 ${r.created}편 · 사진 ${r.photos}장` + (r.existing ? ` · 이미 가져온 게시글 ${r.existing}개` : '') +
+        (r.videos_skipped ? ` · ${r.max_video_seconds || 10}초가 넘는 동영상 ${r.videos_skipped}개는 뺐어요` : '') +
+        (r.label_missing ? ' · 라벨이 가득 차서 Edu 라벨은 붙이지 못했어요' : '') +
+        (r.failed && r.failed.length ? ` · 실패 ${r.failed.length}개 (다시 누르면 이어서 가져와요)` : '');
+      await loadTimeline();
+    }catch(e){ result.textContent = e.message; }
+  };
   const run = async (dry) => {
     if(!dry && !pw.value){ result.textContent = '가져오기는 일기 로그인 비밀번호를 넣어야 해요.'; return; }
     result.textContent = dry ? '살펴보는 중…' : '가져오는 중…';
     try{
       const r = await api(`/api/my/diaries/${d.id}/import-app`, {method: 'POST', body: JSON.stringify(
         {source: sel.value, folder: inp.value, dry_run: dry, overwrite: ow.input.checked, password: pw.value})});
+      if(sel.value === 'kidsnote'){
+        if(!dry){ pw.value = ''; knPoll(); return; }
+        if(!r.found){ result.textContent = '키즈노트 게시글 폴더를 찾지 못했어요. 폴더 이름이 "2021-06-25-제목-번호" 형태인지 확인해 주세요.'; return; }
+        result.textContent = '미리 보기: ' + knSummary(r);
+        return;
+      }
       if(!r.found){ result.textContent = '가져올 일기를 찾지 못했어요. 폴더 안에 내보낸 TXT(…_desc.txt)가 있는지 확인해 주세요.'; return; }
       result.textContent = `${dry ? '미리 보기' : '가져왔어요'}: ${r.first} ~ ${r.last} · 일기 ${r.found}일 · 새 일기 ${r.new} · 글 채움 ${r.text_filled} · 글 그대로 ${r.text_kept} · 사진 ${r.photos}장` +
         (r.measures ? ` · 키/몸무게 ${r.measures}개` : '') + (r.photos_missing ? ` · 폴더에 없는 사진 ${r.photos_missing}장` : '') +
@@ -4746,15 +4778,19 @@ function mdImportBox(d){
   const bar = h('div', 'adm-actions');
   const go = admBtn('가져오기', 'secondary', () => run(false)); go.className = '';
   bar.append(admBtn('미리 보기', 'secondary', () => run(true)), go);
-  const soon = h('div', 'md-mini', '키즈노트는 내보낸 파일 형식을 확인한 뒤 연결할게요.');
-  panel.append(admField('내보낸 폴더', inp), ow.el, admField('일기 로그인 비밀번호', pw), bar, result);
+  panel.append(knHelp, admField('내보낸 폴더', inp), ow.el, admField('일기 로그인 비밀번호', pw), bar, result);
   sel.onchange = () => {
     result.textContent = '';
-    panel.classList.toggle('hidden', sel.value !== 'babytime');
-    soon.classList.toggle('hidden', sel.value !== 'kidsnote');
+    panel.classList.toggle('hidden', !sel.value);
+    knHelp.classList.toggle('hidden', sel.value !== 'kidsnote');
+    ow.el.classList.toggle('hidden', sel.value === 'kidsnote');      // Kidsnote never overwrites: each post is its own entry
   };
-  soon.classList.add('hidden');
-  box.append(panel, soon);
+  knHelp.classList.add('hidden');
+  box.append(panel);
+  // If an import is still running (screen reopened), show its progress
+  api(`/api/my/diaries/${d.id}/import-app/status`).then(st => {
+    if(st && st.running){ sel.value = 'kidsnote'; sel.onchange(); knPoll(); }
+  }).catch(() => {});
   return box;
 }
 
@@ -5741,6 +5777,37 @@ function admDiaries(pane){
   owrap.appendChild(obar);
   box.appendChild(owrap);
 
+  // Google Drive photos still attached to this diary → the same files in Immich (after switching the source to Immich)
+  const d2i = h('div', 'adm-sec');
+  if(d.drive_photos){
+    d2i.appendChild(h('div', 'adm-sech', '구글 드라이브 사진을 Immich 로 바꾸기'));
+    d2i.appendChild(h('div', 'adm-sub', `이 일기장의 일기에 구글 드라이브 사진 ${d.drive_photos}개가 붙어 있습니다. 같은 파일을 Immich 에 올려 두었다면, 파일 지문으로 찾아 Immich 사진으로 바꿉니다. ` +
+      '찾지 못한 사진은 드라이브 사진으로 그대로 남습니다. 사진 출처를 Immich 로 바꿔 저장한 뒤 실행하십시오.'));
+    const d2iOut = h('div', 'adm-sub');
+    const d2iPoll = async () => {
+      try{
+        const st = await api('/api/admin/diaries/' + d.id + '/drive-to-immich');
+        if(st.running){
+          d2iOut.textContent = `${st.phase || '진행 중'}… ` + (st.total && st.done ? `${st.done} / ${st.total}` : (st.listed ? `Immich 사진 ${st.listed}개 확인` : ''));
+          setTimeout(d2iPoll, 1500); return;
+        }
+        if(st.error){ d2iOut.textContent = st.error; return; }
+        const r = st.result; if(!r) return;
+        d2iOut.textContent = `바꿈 ${r.moved}개 · 못 찾음 ${r.not_found}개` + (r.no_fingerprint ? ` · 지문 없음(비교 불가) ${r.no_fingerprint}개` : '') +
+          (r.errors ? ` · 확인 실패 ${r.errors}개` : '') + (r.fingerprint_filled ? ` · 드라이브 목록에서 지문 보충 ${r.fingerprint_filled}개` : '') + (r.not_found_days && r.not_found_days.length ? ` · 남은 날짜: ${r.not_found_days.join(', ')}` : '');
+      }catch(e){ d2iOut.textContent = e.message; }
+    };
+    const d2iBtn = admBtn('드라이브 사진을 Immich 에서 찾아 바꾸기', 'secondary', async () => {
+      if(psrc.value !== d.photo_source){ admNote('사진 출처를 먼저 저장하십시오.', true); return; }
+      if(!window.confirm(`'${d.name}' 일기장의 구글 드라이브 사진을 같은 파일의 Immich 사진으로 바꿀까요?`)) return;
+      try{ await api('/api/admin/diaries/' + d.id + '/drive-to-immich', {method: 'POST'}); d2iOut.textContent = '시작했어요…'; d2iPoll(); }
+      catch(e){ d2iOut.textContent = e.message; }
+    });
+    d2i.append(d2iBtn, d2iOut);
+    api('/api/admin/diaries/' + d.id + '/drive-to-immich').then(st => { if(st && (st.running || st.result || st.error)) d2iPoll(); }).catch(() => {});
+  }
+  box.appendChild(d2i);
+
   // Group permissions (including the owner row)
   const gsec = h('div', 'adm-sec');
     const perm = admLinkGrid(gsec, d.links, {photo: true, owner: {id: d.owner_id, search: d.owner_search, loc: d.owner_loc, people: d.owner_people}});
@@ -5767,6 +5834,7 @@ function admDiaries(pane){
     const v = psrc.value, imm = v === 'immich' || v === 'immich_own';
     boxTitle.textContent = ADM_SRC[v] || '';
     owrap.classList.toggle('hidden', v !== 'immich_own');
+    d2i.classList.toggle('hidden', !imm || !d.drive_photos);
     pwrap.classList.toggle('hidden', v !== 'gdrive');
     psec.classList.toggle('hidden', !imm);
     perm.setPhoto(imm);               // Google Drive and no-photo diaries have no location/people/search, so view/co-write only

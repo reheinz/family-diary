@@ -17,11 +17,12 @@
   위치는 정확히(약 10 m) · 보통(약 100 m) · 대략(약 1 km) · 숨김 중 선택
 - **Immich 연동** — 사진 고르기, 인물·장소·스마트 검색, 비슷한 사진, 동영상 재생(구간 스트리밍),
   태그 동기화(선택), Immich 사진 번호가 바뀌어도 파일 지문으로 자동 재연결. 일기장마다 별도 Immich 서버 사용 가능
-- **구글 드라이브 폴더**를 사진 출처로 사용 (서비스 계정, 읽기 전용)
+- **구글 드라이브 폴더**를 사진 출처로 사용 (서비스 계정, 읽기 전용). 나중에 같은 파일을 Immich 로 옮기면 파일 지문으로 찾아 Immich 사진으로 바꾸기 (관리 → 일기장)
 - **구글 캘린더** — 제목이 일기장 라벨로 시작하는(또는 포함하는) 일정으로 일기 제목·라벨 채우기
 - **자동 일기** — 사진과 일정으로 한 달치 일기를 만들거나 채우기
 - **Chip** — 일기장마다 정하는 수치 기록 (키, 몸무게, LDL 콜레스테롤 등)
-- **가져오기** — 베이비타임 내보내기(구글 드라이브), 키즈노트 백업(이미 Immich 에 있는 사진과 연결)
+- **가져오기** — 베이비타임 내보내기·키즈노트 백업을 구글 드라이브 일기장 폴더에 올려서 (내 일기장 → 육아 앱 일기 가져오기),
+  NAS 에 풀어 둔 키즈노트 백업은 이미 Immich 에 있는 사진과 연결 (관리 → 도구)
 - **관리 화면** — 계정, 그룹, 일기장, 연결, 도구, 변경 기록
 
 ## 보안
@@ -84,6 +85,7 @@ docker compose up -d
   일기장 전용 Immich 는 관리 → 일기장에서 설정합니다.
 
 Immich API 키 권한
+
 | 권한 | 쓰는 곳 | 필요 |
 |---|---|---|
 | `asset.read` | 사진 검색(날짜·장소·스마트), 사진 정보, 파일 지문 확인, 검색어 추천 | **필수** |
@@ -97,6 +99,52 @@ Immich API 키 권한
   JSON 키를 관리 → 연결에 올립니다. 캘린더·드라이브 폴더를 서비스 계정 이메일에 공유하고 관리 → 일기장에서 연결합니다.
 
 
+
+## 육아 앱 기록 가져오기
+
+### 구글 드라이브 일기장: 베이비타임 · 키즈노트
+
+일기장에 연결된 구글 드라이브 폴더 안에 아래처럼 올린 뒤, **내 일기장 → 육아 앱 일기 가져오기**에서 앱을 고르고 *미리 보기* → *가져오기* 를 누릅니다.
+중간 폴더(어린이집·아이 이름 등)는 몇 겹이든 괜찮습니다.
+
+```text
+(일기장에 연결된 드라이브 폴더)/
+├─ BabyTime/
+│  ├─ diary_2021_desc.txt          ← 베이비타임에서 내보낸 일기 (이름에 desc 가 들어간 TXT)
+│  └─ images/
+│     ├─ 20210625_101112.jpg       ← TXT 에 적힌 사진 파일 (TXT 와 같은 폴더나 그 아래)
+│     └─ …
+└─ Kidsnote/
+   └─ 어린이집/                     ← 직접 만든 폴더 (자유)
+      ├─ Kidsnote_album/
+      │  └─ 2021-06-25-생일파티-511008951/    ← 게시글 하나 = 그날 일기 한 편
+      │     ├─ text.txt
+      │     ├─ photos/  001.jpg  002.jpg …
+      │     └─ videos/  001.mp4 …
+      └─ Kidsnote_report/
+         └─ 2021-06-26-알림장-511008952/
+            ├─ text.txt
+            └─ photos/  001.jpg
+```
+
+- 키즈노트 게시글 폴더는 이름이 `YYYY-MM-DD-제목-번호` 형태여야 합니다. 직접 만든 폴더 이름은 날짜로 시작하지 않게 하세요.
+- 구글 드라이브 동영상은 원본을 그대로 보내므로 `GDRIVE_MAX_VIDEO_SECONDS`(기본 10초)보다 긴 동영상은 붙지 않습니다.
+- 이미 가져온 게시글·날짜는 다시 가져와도 겹치지 않습니다.
+
+### Immich 일기장: NAS 에 둔 키즈노트 백업
+
+이미 Immich 에 올라가 있는 사진과 연결해 일기를 만듭니다 (**관리 → 도구 → [키즈노트] 백업 가져오기**).
+
+1. 키즈노트 백업을 NAS 에 풀고, compose 의 `${KIDSNOTE}` 로 컨테이너의 `/import/kidsnote` 에 **읽기 전용**으로 연결합니다 (폴더 구조는 위 `Kidsnote/` 와 같음).
+2. 가져오는 동안만 Immich API 키에 권한을 **임시로** 추가합니다.
+
+   | 권한 | 필요할 때 |
+   |---|---|
+   | `asset.download` | 원본을 비교해 같은 사진 찾기 |
+   | `asset.upload`, `asset.update` | Immich 에 없는 파일을 올리고 설명·날짜·위치 넣기 |
+   | `album.read`, `albumAsset.create` | 앨범을 골라 넣을 때 |
+
+3. 끝나면 추가한 권한을 다시 빼거나, 가져오기용으로 만든 키를 지웁니다.
 
 ## 데이터와 백업
 
@@ -145,11 +193,12 @@ The UI is Korean by default, available other language per account.
 - **Immich integration** — photo picker, people / place / smart search, similar photos, video playback (range streaming),
   optional tag sync, and automatic relinking by file fingerprint when Immich IDs change.
   A diary can also use its own Immich server.
-- **Google Drive folder** as a photo source (read-only, via a service account).
+- **Google Drive folder** as a photo source (read-only, via a service account). If the same files are later moved to Immich, Drive photos can be replaced with them by file fingerprint (Admin → Diaries).
 - **Google Calendar** — fill entry titles and labels from events whose titles start with (or contain) a diary label.
 - **Auto diary** — create or fill a month of entries from photos and calendar events.
 - **Chips** — numeric records defined per diary (height, weight, LDL cholesterol, …).
-- **Imports** — BabyTime exports (from Google Drive) and Kidsnote backups (links photos already in Immich).
+- **Imports** — BabyTime exports and Kidsnote backups uploaded to a Google Drive diary's folder (My diaries → Import from parenting app);
+  Kidsnote backups extracted on the NAS are linked to photos already in Immich (Admin → Tools).
 - **Admin console** — accounts, groups, diaries, connections, tools, and a change log.
 
 ### Security
@@ -225,6 +274,52 @@ Check `TRUSTED_PROXIES` by logging in as admin and opening `/api/admin/client-ip
 - **Google** — create a service account in Google Cloud, enable *Google Calendar API* and *Google Drive API*,
   download a JSON key and upload it in Admin → Connections.
   Share each calendar / Drive folder with the service account email, then link them per diary in Admin → Diaries.
+
+### Importing parenting app records
+
+#### Google Drive diaries: BabyTime · Kidsnote
+
+Upload as below into the Google Drive folder linked to the diary, then choose the app in **My diaries → Import from parenting app** and press *Preview* → *Import*.
+Any number of intermediate folders (daycare, child name, …) is fine.
+
+```text
+(Drive folder linked to the diary)/
+├─ BabyTime/
+│  ├─ diary_2021_desc.txt          ← diary exported from BabyTime (TXT with "desc" in the name)
+│  └─ images/
+│     ├─ 20210625_101112.jpg       ← photos named in the TXT (same folder or below)
+│     └─ …
+└─ Kidsnote/
+   └─ Daycare/                      ← your own folders (any)
+      ├─ Kidsnote_album/
+      │  └─ 2021-06-25-Birthday party-511008951/   ← one post = one entry for that day
+      │     ├─ text.txt
+      │     ├─ photos/  001.jpg  002.jpg …
+      │     └─ videos/  001.mp4 …
+      └─ Kidsnote_report/
+         └─ 2021-06-26-Daily report-511008952/
+            ├─ text.txt
+            └─ photos/  001.jpg
+```
+
+- Kidsnote post folders must be named `YYYY-MM-DD-title-number`. Do not start your own folder names with a date.
+- Google Drive videos are streamed as originals, so videos longer than `GDRIVE_MAX_VIDEO_SECONDS` (default 10 s) are not attached.
+- Posts and dates already imported are not duplicated when you import again.
+
+#### Immich diaries: Kidsnote backup on the NAS
+
+Creates entries linked to photos already in Immich (**Admin → Tools → Import Kidsnote backup**).
+
+1. Extract the Kidsnote backup on the NAS and mount it **read-only** to `/import/kidsnote` via `${KIDSNOTE}` in compose (same layout as `Kidsnote/` above).
+2. Add these permissions to the Immich API key **temporarily**, only while importing:
+
+   | Permission | When |
+   |---|---|
+   | `asset.download` | Matching identical photos by comparing originals |
+   | `asset.upload`, `asset.update` | Uploading files missing in Immich and setting description/date/location |
+   | `album.read`, `albumAsset.create` | Adding to a chosen album |
+
+3. Remove them afterwards, or delete the key you created for the import.
 
 ### Data and backups
 

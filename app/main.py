@@ -1125,6 +1125,11 @@ def admin_overview(admin: User = Depends(access.require_admin), db: Session = De
             "search_off": bool(r and r.search_off), "loc_off": bool(r and r.loc_off), "people_off": bool(r and r.people_off),
             # What the owner reduced: removed view / lowered co-write to view
             "view_off": r is None, "write_off": bool(r is not None and l.can_edit and not r.can_edit)})
+    # Google Drive photos still attached to entries of each diary (to offer moving them to Immich after a source change)
+    drive_photos = dict(db.execute(select(DiaryEntry.diary_id, func.count(func.distinct(EntryPhoto.immich_asset_id)))
+                                   .join(EntryPhoto, EntryPhoto.entry_id == DiaryEntry.id)
+                                   .where(EntryPhoto.immich_asset_id.like(gdrive.PREFIX + "%"))
+                                   .group_by(DiaryEntry.diary_id)).all())
     return {
         "me": admin.id,
         "users": [
@@ -1143,6 +1148,7 @@ def admin_overview(admin: User = Depends(access.require_admin), db: Session = De
              "drive_folder": gdrive.parse_folder(d.drive_folder),
              "drive_sync": _drive_sync_out(db, d.id),
              "own_immich": _own_immich_out(d.id),
+             "drive_photos": drive_photos.get(d.id, 0),
              "owner_search": bool(d.owner_search), "owner_loc": bool(d.owner_loc), "owner_people": bool(d.owner_people),
              "priv_loc_max": d.priv_loc_max, "priv_people_max": d.priv_people_max,
              "privacy": access.diary_privacy(db, d.id)}
@@ -1172,7 +1178,7 @@ def _drive_sync_out(db: Session, diary_id: int) -> dict | None:
 
 
 class AppImportInput(BaseModel):
-    source: str = "babytime"                    # babytime · kidsnote (in preparation)
+    source: str = "babytime"                    # babytime · kidsnote (backup folders uploaded to the Drive folder)
     folder: str = Field(default="", max_length=500)   # Export folder link to import (must be inside the Drive folder linked to the diary)
     dry_run: bool = True                        # If True, change nothing and only count what would be imported
     overwrite: bool = False                     # Replace with the imported text even on days that already have text
@@ -1260,7 +1266,9 @@ def _apply_app_import(db: Session, d: Diary, user: User, entries: list[dict], dr
 @app.post("/api/my/diaries/{diary_id}/import-app")
 async def import_app_diary(diary_id: int, payload: AppImportInput, user: User = Depends(require_write),
                            _=Depends(check_csrf), db: Session = Depends(get_db)):
-    """Import diaries exported by a parenting app (BabyTime) into this diary: create or fill an entry per date and attach text, height/weight and Drive photos.
+    """Import diaries exported by a parenting app into this diary.
+    - BabyTime: create or fill an entry per date and attach text, height/weight and Drive photos.
+    - Kidsnote: backup folders uploaded to the Drive folder, one entry per post (runs in the background; see .../import-app/status).
     - Only co-writers of the diary, and only diaries whose photo source is Google Drive.
     - The import folder must be inside the Drive folder linked by the admin (so others' folders cannot be pulled in).
     - Photos are matched by name only in the folder containing each export file and below."""
@@ -1269,9 +1277,7 @@ async def import_app_diary(diary_id: int, payload: AppImportInput, user: User = 
         raise HTTPException(status_code=404, detail="일기장을 찾을 수 없습니다.")
     if d.photo_source != "gdrive" or not gdrive.parse_folder(d.drive_folder):
         raise HTTPException(status_code=400, detail="사진 출처가 구글 드라이브인 일기장에서만 가져올 수 있어요.")
-    if payload.source == "kidsnote":
-        raise HTTPException(status_code=400, detail="키즈노트 가져오기는 아직 준비 중이에요. 내보낸 파일 형식을 확인한 뒤 연결할게요.")
-    if payload.source != "babytime":
+    if payload.source not in ("babytime", "kidsnote"):
         raise HTTPException(status_code=400, detail="가져올 앱이 올바르지 않습니다.")
     root = gdrive.parse_folder(d.drive_folder)
     src = gdrive.parse_folder(payload.folder) or root
@@ -1287,8 +1293,149 @@ async def import_app_diary(diary_id: int, payload: AppImportInput, user: User = 
         throttle_clear(db, bkey)
 
     db.commit()
+    if payload.source == "kidsnote":
+        if payload.dry_run:
+            return await _kn_drive_preview(db, d, src)
+        return _kn_drive_start(d, user, src)
     entries = await gdrive.babytime_exports(src)
     return _apply_app_import(db, d, user, entries, payload.dry_run, payload.overwrite)
+
+
+# ---------- Kidsnote backup uploaded to a Google Drive diary's folder ----------
+# Same folder layout as the NAS import ('2021-06-25-title-number/text.txt, photos/001.jpg, videos/001.mp4'):
+# one folder = one entry for that day, label Edu, photos are the Drive files in that folder. Runs in the background
+# (listing and reading hundreds of posts can take longer than a proxy waits); the UI polls the status.
+_KN_DRIVE_JOBS: dict[int, dict] = {}
+
+
+def _kn_drive_key(diary_id: int, item: dict) -> str:
+    return f"kidsnote-gd:{diary_id}:{item['key']}"[:300]
+
+
+def _kn_drive_counts(db: Session, d: Diary, items: list[dict]) -> dict:
+    keys = [_kn_drive_key(d.id, it) for it in items]
+    done = set()
+    for i in range(0, len(keys), 500):
+        done |= {k for (k,) in db.execute(select(DiaryEntry.import_key).where(DiaryEntry.import_key.in_(keys[i:i + 500]))).all()}
+    todo = [it for it, k in zip(items, keys) if k not in done]
+    photos = videos = long_videos = 0
+    for it in todo:
+        for f in it["files"]:
+            row = gdrive.media_row(f)
+            if not row["is_video"]:
+                photos += 1
+            elif drive_index.video_ok(row["duration"]):
+                videos += 1
+            else:
+                long_videos += 1
+    return {"found": len(items), "new": len(todo), "existing": len(items) - len(todo), "photos": photos, "videos": videos,
+            "videos_skipped": long_videos, "max_video_seconds": drive_index.MAX_VIDEO_SECONDS,
+            "first": items[0]["date"].isoformat() if items else None, "last": items[-1]["date"].isoformat() if items else None,
+            "todo": todo}
+
+
+async def _kn_drive_preview(db: Session, d: Diary, src: str) -> dict:
+    items = await gdrive.kidsnote_posts(src)
+    rep = _kn_drive_counts(db, d, items)
+    rep.pop("todo")
+    rep.update(source="kidsnote", dry_run=True)
+    return rep
+
+
+def _kn_drive_start(d: Diary, user: User, src: str) -> dict:
+    st = _KN_DRIVE_JOBS.get(d.id)
+    if st and st.get("running"):
+        raise HTTPException(status_code=409, detail="이 일기장에서 키즈노트 가져오기가 이미 진행 중이에요.")
+    st = {"running": True, "phase": "폴더 읽는 중", "done": 0, "total": 0, "result": None, "error": None, "user_id": user.id}
+    _KN_DRIVE_JOBS[d.id] = st
+    st["_task"] = asyncio.create_task(_kn_drive_job(d.id, user.id, user.username, src, st))   # Keep a reference
+    return {"source": "kidsnote", "started": True}
+
+
+async def _kn_drive_job(diary_id: int, user_id: int, username: str, src: str, st: dict) -> None:
+    try:
+        items = await gdrive.kidsnote_posts(src)
+        with Session(engine) as db:
+            d = db.get(Diary, diary_id)
+            rep = _kn_drive_counts(db, d, items)
+        todo = rep.pop("todo")
+        st.update(phase="글 읽는 중", total=len(todo))
+        texts = await gdrive.download_texts([it["text_id"] for it in todo if it.get("text_id")])
+        st["phase"] = "일기 만드는 중"
+        res = {"source": "kidsnote", "found": rep["found"], "existing": rep["existing"], "created": 0, "photos": 0,
+               "videos_skipped": 0, "max_video_seconds": rep["max_video_seconds"], "failed": [], "label_missing": False,
+               "first": rep["first"], "last": rep["last"]}
+        with Session(engine) as db:
+            # Label (Edu): create it in the diary if missing (or restore it from the trash)
+            label = kidsnote.LABEL
+            lab = db.scalar(select(DiaryLabel).where(DiaryLabel.diary_id == diary_id, DiaryLabel.key == label))
+            if lab is None:
+                n = db.scalar(select(func.count()).select_from(DiaryLabel).where(DiaryLabel.diary_id == diary_id, DiaryLabel.trashed.is_(False))) or 0
+                if n < MAX_LABELS:
+                    db.add(DiaryLabel(diary_id=diary_id, key=label, color="#6a5acd", sort=n))
+                else:
+                    label, res["label_missing"] = "", True
+            elif lab.trashed:
+                lab.trashed = False
+            db.commit()
+            for it in todo:
+                try:
+                    no = (db.scalar(select(func.max(DiaryEntry.entry_no_in_day)).where(
+                        DiaryEntry.diary_id == diary_id, DiaryEntry.entry_date == it["date"])) or 0) + 1
+                    e = DiaryEntry(diary_id=diary_id, entry_date=it["date"], entry_no_in_day=no, title=it["title"] or None,
+                                   text=texts.get(it.get("text_id") or "", ""), kind="diary", created_by=user_id,
+                                   categories=label, audience="diary", import_key=_kn_drive_key(diary_id, it),
+                                   source_file=("kidsnote:" + it["key"])[-255:])
+                    db.add(e)
+                    db.flush()
+                    order = 0
+                    noon = datetime.combine(it["date"], datetime.min.time()).replace(hour=12)
+                    for k, f in enumerate(it["files"]):
+                        aid = gdrive.PREFIX + f["id"]
+                        if not gdrive.ASSET_RE.match(aid):
+                            continue
+                        row = gdrive.media_row(f)
+                        if row["is_video"] and not drive_index.video_ok(row["duration"]):
+                            res["videos_skipped"] += 1        # Drive videos travel as originals, so only short ones
+                            continue
+                        db.add(EntryPhoto(entry_id=e.id, immich_asset_id=aid, display_order=order,
+                                          media_type="VIDEO" if row["is_video"] else "IMAGE", duration=row["duration"],
+                                          checksum=row["sha1"] or row["md5"], file_name=row["name"] or None))
+                        order += 1
+                        res["photos"] += 1
+                        # Stored Drive list: files without capture info get the post date (until the next listing does the same)
+                        if not (f.get("imageMediaMetadata") or {}).get("time"):
+                            t = noon + timedelta(seconds=k)
+                            for m in db.scalars(select(DriveMedia).where(DriveMedia.file_id == f["id"])).all():
+                                m.taken_at, m.taken_day = t, t.date()
+                    db.commit()
+                    res["created"] += 1
+                except Exception as exc:          # Skip only this post and continue (pressing again later resumes)
+                    db.rollback()
+                    log.warning("Kidsnote (Drive) import failed %s: %r", it["key"], exc)
+                    res["failed"].append(f"{it['date']} {it['title']}")
+                st["done"] += 1
+            d = db.get(Diary, diary_id)
+            access.log_admin(db, username, "키즈노트 가져오기 (구글 드라이브)",
+                             f"{d.name if d else diary_id} · 일기 {res['created']}편 · 사진 {res['photos']}개 · 실패 {len(res['failed'])}")
+            db.commit()
+        st["result"] = res
+    except Exception as exc:
+        log.exception("Kidsnote (Drive) import error")
+        st["error"] = exc.detail if isinstance(exc, HTTPException) else "가져오는 중 오류가 났어요."
+    finally:
+        st["running"] = False
+
+
+@app.get("/api/my/diaries/{diary_id}/import-app/status")
+def my_diary_import_status(diary_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Progress of the background Kidsnote (Drive) import of this diary (co-writers only)."""
+    if diary_id not in access.writable_diary_ids(db, user):
+        raise HTTPException(status_code=404, detail="일기장을 찾을 수 없습니다.")
+    st = _KN_DRIVE_JOBS.get(diary_id)
+    if not st:
+        return {"running": False, "result": None}
+    return {k: st[k] for k in ("running", "phase", "done", "total", "result", "error")}
 
 
 _DRIVE_REFRESH_AT: dict[int, float] = {}
@@ -3345,6 +3492,126 @@ def _remap_asset(db: Session, old: str, new: str) -> int:
     db.execute(delete(PhotoPlace).where(PhotoPlace.asset_id.in_([old, new])))   # The address is fetched again next time it is viewed
     _SET_CACHE.clear()
     return n
+
+
+# ---------- Admin → Diaries: Google Drive photos → the same files in Immich (after switching the photo source) ----------
+# Drive fingerprints are stored in Immich's format (SHA-1, base64), so an identical file uploaded to Immich has the same value.
+_D2I_JOBS: dict[int, dict] = {}
+
+
+def _remap_in_diary(db: Session, diary_id: int, old: str, new: str) -> int:
+    """Like _remap_asset, but only for entries of this diary (the same Drive photo may stay attached in other Drive diaries)."""
+    n = 0
+    ids = select(DiaryEntry.id).where(DiaryEntry.diary_id == diary_id)
+    for r in db.scalars(select(EntryPhoto).where(EntryPhoto.immich_asset_id == old, EntryPhoto.entry_id.in_(ids))).all():
+        dup = db.scalar(select(EntryPhoto.id).where(EntryPhoto.entry_id == r.entry_id, EntryPhoto.immich_asset_id == new))
+        if dup:
+            db.delete(r)
+        else:
+            r.immich_asset_id = new
+        n += 1
+    db.execute(delete(PhotoPlace).where(PhotoPlace.asset_id == new))   # The address is fetched again next time it is viewed
+    _SET_CACHE.clear()
+    return n
+
+
+async def _d2i_job(diary_id: int, admin_name: str, st: dict) -> None:
+    res = {"checked": 0, "moved": 0, "not_found": 0, "no_fingerprint": 0, "not_found_days": [], "errors": 0}
+    try:
+        with Session(engine) as db:
+            d = db.get(Diary, diary_id)
+            conn = diary_id if d.photo_source == "immich_own" else None
+            rows = db.execute(select(EntryPhoto.immich_asset_id, func.max(EntryPhoto.checksum), func.max(EntryPhoto.file_name))
+                              .join(DiaryEntry, DiaryEntry.id == EntryPhoto.entry_id)
+                              .where(DiaryEntry.diary_id == diary_id, EntryPhoto.immich_asset_id.like(gdrive.PREFIX + "%"))
+                              .group_by(EntryPhoto.immich_asset_id)).all()
+        client = immich_scope.client(conn)
+        st.update(phase="Immich 사진 목록 받는 중", total=len(rows))
+        by_ck: dict[str, list] = {}
+        for a in await client.all_fingerprints(on_page=lambda n: st.update(listed=n)):
+            if a.get("checksum"):
+                by_ck.setdefault(a["checksum"], []).append(a)
+        st["phase"] = "바꾸는 중"
+        lost: list[str] = []
+        for aid, ck, fn in rows:
+            res["checked"] += 1
+            st["done"] = res["checked"]
+            if not _is_sha1_b64(ck):
+                # Old records hold only MD5: take the SHA-1 from the stored Drive list if the file is still there
+                with Session(engine) as db:
+                    m = db.scalars(select(DriveMedia).where(DriveMedia.file_id == gdrive.file_id(aid), DriveMedia.sha1.is_not(None))).first()
+                    if m is not None and _is_sha1_b64(m.sha1):
+                        ck = m.sha1
+                        for p in db.scalars(select(EntryPhoto).where(EntryPhoto.immich_asset_id == aid)).all():
+                            p.checksum = ck
+                        db.commit()
+                        res["fingerprint_filled"] = res.get("fingerprint_filled", 0) + 1
+            if not _is_sha1_b64(ck):
+                res["no_fingerprint"] += 1       # MD5 only and no SHA-1 available: cannot be compared with Immich
+                lost.append(aid)
+                continue
+            cands = by_ck.get(ck)
+            if not cands:
+                try:
+                    cands = await client.find_by_checksum(ck)      # Archived/hidden photos may be missing from the list
+                except HTTPException:
+                    res["errors"] += 1
+                    continue
+            pick = _pick_same_file(cands or [], fn, aid)
+            if pick is None:
+                res["not_found"] += 1
+                lost.append(aid)
+                continue
+            with Session(engine) as db:
+                _remap_in_diary(db, diary_id, aid, pick["id"])
+                db.commit()
+            res["moved"] += 1
+        if lost:
+            with Session(engine) as db:
+                days = db.scalars(select(DiaryEntry.entry_date).join(EntryPhoto, EntryPhoto.entry_id == DiaryEntry.id)
+                                  .where(DiaryEntry.diary_id == diary_id, EntryPhoto.immich_asset_id.in_(lost[:2000]))
+                                  .distinct().order_by(DiaryEntry.entry_date)).all()
+            res["not_found_days"] = [x.isoformat() for x in days][:60]
+        with Session(engine) as db:
+            d = db.get(Diary, diary_id)
+            access.log_admin(db, admin_name, "드라이브 사진을 Immich 로 바꾸기",
+                             f"{d.name if d else diary_id} · 바꿈 {res['moved']} · 못 찾음 {res['not_found']} · 지문 없음 {res['no_fingerprint']}")
+            db.commit()
+        st["result"] = res
+    except HTTPException as exc:
+        st["error"] = exc.detail
+    except Exception:
+        log.exception("Drive → Immich move failed (diary %s)", diary_id)
+        st["error"] = "바꾸는 중 오류가 났어요."
+    finally:
+        st["running"] = False
+
+
+@app.post("/api/admin/diaries/{diary_id}/drive-to-immich")
+async def admin_drive_to_immich(diary_id: int, admin: User = Depends(access.require_admin), _=Depends(check_csrf),
+                                db: Session = Depends(get_db)):
+    """Replace Google Drive photos attached to this diary's entries with the same files in Immich (found by fingerprint).
+    Only for diaries whose photo source is now Immich (default or own). Photos not found stay as Drive photos."""
+    d = db.get(Diary, diary_id)
+    if not d:
+        raise HTTPException(status_code=404, detail="일기장을 찾을 수 없습니다.")
+    if d.photo_source not in ("immich", "immich_own"):
+        raise HTTPException(status_code=400, detail="사진 출처를 Immich 로 바꿔 저장한 뒤 실행하십시오.")
+    st = _D2I_JOBS.get(diary_id)
+    if st and st.get("running"):
+        raise HTTPException(status_code=409, detail="이미 진행 중입니다.")
+    st = {"running": True, "phase": "준비 중", "done": 0, "total": 0, "listed": 0, "result": None, "error": None}
+    _D2I_JOBS[diary_id] = st
+    st["_task"] = asyncio.create_task(_d2i_job(diary_id, admin.username, st))    # Keep a reference
+    return {"started": True}
+
+
+@app.get("/api/admin/diaries/{diary_id}/drive-to-immich")
+def admin_drive_to_immich_status(diary_id: int, admin: User = Depends(access.require_admin)):
+    st = _D2I_JOBS.get(diary_id)
+    if not st:
+        return {"running": False, "result": None}
+    return {k: st[k] for k in ("running", "phase", "done", "total", "listed", "result", "error")}
 
 
 async def _heal_asset(db: Session, asset_id: str) -> str | None:

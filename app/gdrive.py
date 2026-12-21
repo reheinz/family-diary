@@ -34,7 +34,7 @@ PREFIX = "gd_"
 FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,100}$")
 ASSET_RE = re.compile(r"^gd_[A-Za-z0-9_-]{10,70}$")      # So it fits in the entry photo column (80 chars)
 FOLDER_MIME = "application/vnd.google-apps.folder"
-MAX_FOLDERS = 2000            # Follow subfolders only this deep (guards against accidentally sharing the whole Drive)
+MAX_FOLDERS = 6000            # At most this many subfolders (guards against accidentally sharing the whole Drive; a Kidsnote backup has ~3 per post)
 
 _creds = None
 _creds_lock = threading.Lock()
@@ -156,13 +156,14 @@ def _is_media_mime(m: str) -> bool:
 
 
 async def _walk(client: httpx.AsyncClient, folder_id: str):
-    """Walk the folder and subfolders → (photos/videos, export text files [(ID, name, containing folder)], folder → parent folder)"""
+    """Walk the folder and subfolders → (photos/videos, text files [(ID, name, containing folder)], folder → parent folder, folder → name)"""
     if not FILE_ID_RE.match(folder_id or ""):
         raise HTTPException(status_code=400, detail="구글 드라이브 폴더 링크가 비어 있거나 올바르지 않아요.")
     out: list[dict] = []
     shortcut_files: list[str] = []
     text_files: list[tuple[str, str, str | None]] = []
     parent_of: dict[str, str | None] = {folder_id: None}   # Folder → parent folder (only inside the linked folder)
+    names: dict[str, str] = {}                              # Folder → folder name (Kidsnote 'YYYY-MM-DD-title-number' folders)
     todo, seen = [folder_id], {folder_id}
     # First check the folder itself is visible (report here if it is not shared)
     await _get(client, f"/files/{folder_id}", {"fields": "id,mimeType", "supportsAllDrives": "true"})
@@ -171,7 +172,7 @@ async def _walk(client: httpx.AsyncClient, folder_id: str):
         q = "(" + " or ".join(f"'{fid}' in parents" for fid in batch) + ") and trashed = false and " \
             "(mimeType = '" + FOLDER_MIME + "' or mimeType = '" + SHORTCUT_MIME + "'" \
             " or mimeType contains 'image/' or mimeType contains 'video/' or mimeType = 'text/html'" \
-            " or (mimeType = 'text/plain' and name contains 'desc'))"
+            " or (mimeType = 'text/plain' and (name contains 'desc' or name = 'text.txt' or name = 'note.txt')))"
         page = None
         while True:
             params = {"q": q, "fields": FIELDS, "pageSize": 1000, "supportsAllDrives": "true",
@@ -193,6 +194,7 @@ async def _walk(client: httpx.AsyncClient, folder_id: str):
                             seen.add(tid)
                             todo.append(tid)
                             parent_of[tid] = parent
+                            names[tid] = f.get("name") or ""
                     elif _is_media_mime(tmt):
                         shortcut_files.append(tid)
                 elif mt == FOLDER_MIME:
@@ -200,6 +202,7 @@ async def _walk(client: httpx.AsyncClient, folder_id: str):
                         seen.add(f["id"])
                         todo.append(f["id"])
                         parent_of[f["id"]] = parent
+                        names[f["id"]] = f.get("name") or ""
                 elif mt in ("text/html", "text/plain"):
                     text_files.append((f["id"], f.get("name") or "", parent))
                 elif _is_media_mime(mt):
@@ -219,7 +222,9 @@ async def _walk(client: httpx.AsyncClient, folder_id: str):
         if _is_media_mime(f.get("mimeType")):
             out.append(f)
             have.add(tid)
-    return out, text_files, parent_of
+    if len(seen) >= MAX_FOLDERS:
+        log.warning("Google Drive folder %s: stopped at %d subfolders; some photos may be missing", folder_id, MAX_FOLDERS)
+    return out, text_files, parent_of, names
 
 
 def _pick_exports(text_files: list, txt_only: bool = False) -> list:
@@ -227,6 +232,8 @@ def _pick_exports(text_files: list, txt_only: bool = False) -> list:
     (avoids fetching identical content several times → faster listing)."""
     by_folder: dict = {}
     for fid, name, folder in text_files:
+        if name.lower() in KN_TEXT_NAMES:          # Kidsnote post bodies are not parenting app exports
+            continue
         by_folder.setdefault(folder, []).append((fid, name, folder))
     out = []
     for files in by_folder.values():
@@ -271,7 +278,7 @@ def _nearest(parent: str | None, parent_of: dict, table: dict, key: str):
 async def list_folder_media(folder_id: str) -> list[dict]:
     """Fetch all photos/videos of the folder and its subfolders."""
     async with httpx.AsyncClient(timeout=30) as client:
-        out, text_files, parent_of = await _walk(client, folder_id)
+        out, text_files, parent_of, names = await _walk(client, folder_id)
         # Diaries exported by parenting apps (BabyTime etc., HTML/TXT): read 'date → photo file names of that day' to date photos without capture info
         # An export file only dates photos in its own folder and below (so the same names in other months' / other children's exports do not mix)
         hints: dict[str | None, dict[str, datetime]] = {}
@@ -287,6 +294,96 @@ async def list_folder_media(folder_id: str) -> list[dict]:
                 d = _nearest((f.get("parents") or [None])[0], parent_of, hints, f.get("name") or "")
                 if d is not None:
                     f["_hint_date"] = d
+        # Kidsnote backup folders ('2021-06-25-title-number/photos/001.jpg'): files without capture info get the post date
+        # (12:00, 1 s apart in file order), like the NAS Kidsnote import
+        posts = _kidsnote_folders(names)
+        if posts:
+            for fid, fl in _files_by_post(out, posts, parent_of, names).items():
+                noon = datetime.combine(posts[fid]["date"], datetime.min.time()).replace(hour=12)
+                for k, f in enumerate(fl):
+                    if not f.get("_hint_date"):
+                        f["_hint_date"] = noon + timedelta(seconds=k)
+    return out
+
+
+# ---------------------------------------------------------------- Kidsnote backup (uploaded to the diary's Drive folder)
+KN_TEXT_NAMES = ("text.txt", "note.txt")
+
+
+def _kidsnote_folders(names: dict) -> dict:
+    """Folder ID → {date, name, title} for folders named like a Kidsnote post ('2021-06-25-title-511008951')."""
+    from . import kidsnote
+    posts = {}
+    for fid, raw in names.items():
+        name = kidsnote.decode_name(raw or "")
+        m = kidsnote._DIR_RE.match(name)
+        if not m:
+            continue
+        try:
+            day = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            continue
+        title = re.sub(r"[-_ ]+\d{6,}$", "", m.group(4).strip()).strip(" -_")
+        posts[fid] = {"date": day, "name": name, "title": title[:200]}
+    return posts
+
+
+def _files_by_post(media: list, posts: dict, parent_of: dict, names: dict) -> dict:
+    """Post folder ID → its photos/videos (in the post folder itself or its photos/ · videos/ subfolders), in file order."""
+    from . import kidsnote
+    groups: dict[str, list] = {}
+    for f in media:
+        p = (f.get("parents") or [None])[0]
+        rank = 0
+        if p not in posts and p in parent_of and kidsnote.decode_name(names.get(p, "")).lower() in ("photos", "videos"):
+            rank = 1 if names.get(p, "").lower() == "photos" else 2
+            p = parent_of.get(p)
+        if p in posts:
+            groups.setdefault(p, []).append((rank, f.get("name") or "", f))
+    return {fid: [f for _, _, f in sorted(items, key=lambda x: (x[0], x[1]))] for fid, items in groups.items()}
+
+
+async def kidsnote_posts(folder_id: str) -> list[dict]:
+    """Kidsnote backup folders inside the linked Drive folder → one item per post:
+    {key, date, title, kind, label, kind_name, files, text_id}. Text is not downloaded here (see download_texts)."""
+    from . import kidsnote
+    async with httpx.AsyncClient(timeout=30) as client:
+        media, text_files, parent_of, names = await _walk(client, folder_id)
+    posts = _kidsnote_folders(names)
+    files = _files_by_post(media, posts, parent_of, names)
+    texts = {}
+    for tid, name, parent in text_files:
+        if name.lower() in KN_TEXT_NAMES and parent in posts:
+            texts.setdefault(parent, tid)
+    out = []
+    for fid, info in posts.items():
+        if fid not in files and fid not in texts:
+            continue                       # Empty folder (or not a post)
+        chain, p = [], parent_of.get(fid)
+        for _ in range(10):
+            if p is None:
+                break
+            chain.append(kidsnote.decode_name(names.get(p, "")))
+            p = parent_of.get(p)
+        kind = kidsnote._kind_of(list(reversed(chain)))
+        out.append({"key": f"{kind}:{info['name']}", "date": info["date"], "title": info["title"], "kind": kind,
+                    "label": kidsnote.LABELS[kind], "kind_name": kidsnote.KIND_NAMES[kind],
+                    "files": files.get(fid, []), "text_id": texts.get(fid)})
+    out.sort(key=lambda x: (x["date"], x["kind"], x["key"]))
+    return out
+
+
+async def download_texts(ids: list[str], concurrency: int = 8) -> dict[str, str]:
+    """Download several small text files at once (Kidsnote post bodies). Failed ones are left out."""
+    sem = asyncio.Semaphore(concurrency)
+    out: dict[str, str] = {}
+    async with httpx.AsyncClient(timeout=30) as client:
+        async def one(fid):
+            async with sem:
+                t = await _download_text(client, fid)
+                if t is not None:
+                    out[fid] = t.lstrip("\ufeff").strip()
+        await asyncio.gather(*(one(i) for i in ids))
     return out
 
 
@@ -361,7 +458,7 @@ async def babytime_exports(folder_id: str) -> list[dict]:
     """Read all BabyTime diaries (TXT) in the linked folder and pair each day's entry with the Drive files of its photos.
     Photos are only looked up in the folder containing that TXT and below (so other months / other children do not mix)."""
     async with httpx.AsyncClient(timeout=30) as client:
-        media, text_files, parent_of = await _walk(client, folder_id)
+        media, text_files, parent_of, _names = await _walk(client, folder_id)
         by_folder: dict[str | None, dict[str, dict]] = {}   # Folder containing photos → name → file
         for f in media:
             by_folder.setdefault((f.get("parents") or [None])[0], {})[f.get("name") or ""] = f
