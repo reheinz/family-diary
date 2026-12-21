@@ -82,8 +82,21 @@ docker compose up -d
 
 - **Immich** — 관리 → 연결. Immich 에서 이 앱 전용 API 키를 만들어 넣고, *연결 시험* 으로 권한을 확인합니다.
   일기장 전용 Immich 는 관리 → 일기장에서 설정합니다.
+
+Immich API 키 권한
+| 권한 | 쓰는 곳 | 필요 |
+|---|---|---|
+| `asset.read` | 사진 검색(날짜·장소·스마트), 사진 정보, 파일 지문 확인, 검색어 추천 | **필수** |
+| `asset.view` | 썸네일·미리보기, 동영상 재생 | **필수** |
+| `person.read` | 인물 검색, 기본 인물, 얼굴 사진 | 인물 기능을 쓸 때 |
+| `tag.read`, `tag.create`, `tag.asset` | 일기 태그를 Immich 태그로 동기화 | 일기장에서 태그 동기화를 켤 때 |
+| `user.read`, `server.about` | 연결 시험에서 사용자 이름·버전 표시 | 선택 |
+
+
 - **구글** — 구글 클라우드에서 서비스 계정을 만들고 *Google Calendar API* 와 *Google Drive API* 를 켠 뒤,
   JSON 키를 관리 → 연결에 올립니다. 캘린더·드라이브 폴더를 서비스 계정 이메일에 공유하고 관리 → 일기장에서 연결합니다.
+
+
 
 ## 데이터와 백업
 
@@ -198,6 +211,17 @@ Check `TRUSTED_PROXIES` by logging in as admin and opening `/api/admin/client-ip
 
 - **Immich** — Admin → Connections. Create a dedicated API key in Immich; *Test connection* reports missing permissions.
   A diary can use its own Immich in Admin → Diaries.
+  
+| Permission | Used for | Needed |
+|---|---|---|
+| `asset.read` | Photo search (date, place, smart), photo info, fingerprint checks, search suggestions | **Required** |
+| `asset.view` | Thumbnails, previews, video playback | **Required** |
+| `person.read` | People search, default person, face images | For people features |
+| `tag.read`, `tag.create`, `tag.asset` | Syncing entry tags to Immich tags | If a diary enables tag sync |
+| `user.read`, `server.about` | Showing user name / version in the connection test | Optional |
+
+
+
 - **Google** — create a service account in Google Cloud, enable *Google Calendar API* and *Google Drive API*,
   download a JSON key and upload it in Admin → Connections.
   Share each calendar / Drive folder with the service account email, then link them per diary in Admin → Diaries.
