@@ -2,11 +2,11 @@
 
 **한국어** · [English](#english)
 
-가정용 서버(예: Synology NAS)에 직접 설치해 쓰는 가족 일기장입니다.
+가정용 서버에 직접 설치해 쓰는 가족 일기장입니다.
 매일 일기를 쓰고, **Immich** 또는 **구글 드라이브** 폴더의 사진·동영상을 붙이고,
 **구글 캘린더** 일정으로 제목과 라벨을 채우며, 일기장마다 원하는 가족 그룹에만 공개할 수 있습니다.
 
-화면은 한국어가 기본이며, 계정마다 영어·일본어·중국어로 바꿀 수 있습니다.
+화면은 한국어가 기본이며, 계정마다 일부 언어 지원됩니다.
 
 ## 기능
 
@@ -87,7 +87,7 @@ docker compose up -d
 
 ## 데이터와 백업
 
-실행 중에 바뀌는 것은 모두 `data/` 에 있습니다 (절대 커밋하지 마세요).
+실행 중에 바뀌는 것은 모두 `data/` 에 있습니다.
 
 | 파일 | 내용 |
 |---|---|
@@ -116,11 +116,11 @@ docker exec -it family-diary /opt/venv/bin/python -m app.perm_check <아이디> 
 
 [한국어](#family-diary) · **English**
 
-A self-hosted family diary for a home server (e.g. Synology NAS).
+A self-hosted family diary for a home server.
 Write daily entries, attach photos and videos from **Immich** or a **Google Drive** folder,
 pull titles and labels from **Google Calendar**, and share each diary with exactly the family groups you choose.
 
-The UI is Korean by default, with English, Japanese and Chinese available per account.
+The UI is Korean by default, available other language per account.
 
 ### Features
 
@@ -204,7 +204,7 @@ Check `TRUSTED_PROXIES` by logging in as admin and opening `/api/admin/client-ip
 
 ### Data and backups
 
-Everything that changes at runtime is in `data/` (never commit it):
+Everything that changes at runtime is in `data/`
 
 | File | Contents |
 |---|---|
